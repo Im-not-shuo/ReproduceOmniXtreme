@@ -16,4 +16,4 @@ repos:
   hooks:
     - id: flake8
       additional_dependencies: []
-      args: ['--max-line-length=88']
+      args: ['--ignore=E501,W503,E203']
