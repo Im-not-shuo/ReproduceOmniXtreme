@@ -6,8 +6,9 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "mjlab",
-    "flow_matching"
+    "flow_matching",
+    "positional-encodings"
 ]
 
 [tool.uv.sources]
-mjlab = { git = "https://github.com/mujocolab/mjlab" }
+mjlab = { git = "https://github.com/mujocolab/mjlab", rev = "ce4ab5847f7e653178953f09b1ef945fbabd9704" }
