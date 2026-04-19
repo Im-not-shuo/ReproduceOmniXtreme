@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
 from tensordict import TensorDict
 
 from rsl_rl.env import VecEnv
@@ -57,20 +56,15 @@ class Dagger:
         student: FlowMatching,
         teacher: MLPModel,
         storage: RolloutStorage,
-        num_learning_epochs: int = 1,
-        gradient_length: int = 15,
-        learning_rate: float = 1e-3,
-        max_grad_norm: float | None = None,
-        loss_type: str = "mse",
-        optimizer: str = "adam",
-        device: str = "cpu",
-        max_dataset_size: int | None = None,
+        num_learning_epochs: int = 5,
+        gradient_length: int = 2400,
+        device: str = "cuda:0",
+        max_dataset_size: int | None = 50000,
         sample_ratio: float = 1.0,
-        beta_schedule: str = "linear",
-        beta_start: float = 1.0,
-        beta_end: float = 0.0,
-        beta_decay_steps: int = 1000,
-        multi_gpu_cfg: dict | None = None,
+        beta_schedule: str = "exponential",
+        beta_start: float = 0.99,
+        beta_end: float = 0.5,
+        beta_decay_steps: int = 150,
         **kwargs: dict,
     ) -> None:
         """Initialize the DAgger algorithm with models, storage, and optimization settings.
@@ -81,10 +75,6 @@ class Dagger:
             storage: Rollout storage for collecting transitions.
             num_learning_epochs: Number of epochs per update.
             gradient_length: Number of steps before gradient update.
-            learning_rate: Learning rate for the optimizer.
-            max_grad_norm: Maximum gradient norm for clipping.
-            loss_type: Loss function type ('mse' or 'huber').
-            optimizer: Optimizer type ('adam', 'sgd', etc.).
             device: Device for computation.
             max_dataset_size: Maximum number of samples in aggregated dataset (None for unlimited).
             sample_ratio: Ratio of samples to use from aggregated dataset (0.0-1.0).
@@ -92,18 +82,9 @@ class Dagger:
             beta_start: Initial probability of using teacher action.
             beta_end: Final probability of using teacher action.
             beta_decay_steps: Number of steps to decay beta.
-            multi_gpu_cfg: Multi-GPU configuration.
             **kwargs: Additional unused config parameters.
         """
         self.device = device
-        self.is_multi_gpu = multi_gpu_cfg is not None
-
-        if multi_gpu_cfg is not None:
-            self.gpu_global_rank = multi_gpu_cfg["global_rank"]
-            self.gpu_world_size = multi_gpu_cfg["world_size"]
-        else:
-            self.gpu_global_rank = 0
-            self.gpu_world_size = 1
 
         self.student = student.to(self.device)
         self.teacher = teacher.to(self.device)
@@ -114,19 +95,7 @@ class Dagger:
 
         self.num_learning_epochs = num_learning_epochs
         self.gradient_length = gradient_length
-        self.learning_rate = learning_rate
-        self.max_grad_norm = max_grad_norm
-
-        loss_fn_dict = {
-            "mse": nn.functional.mse_loss,
-            "huber": nn.functional.huber_loss,
-        }
-        if loss_type in loss_fn_dict:
-            self.loss_fn = loss_fn_dict[loss_type]
-        else:
-            raise ValueError(
-                f"Unknown loss type: {loss_type}. Supported types are: {list(loss_fn_dict.keys())}"
-            )
+        self.learning_rate = self.student.learning_rate
 
         self.max_dataset_size = max_dataset_size
         self.sample_ratio = sample_ratio
@@ -166,13 +135,13 @@ class Dagger:
         With probability beta, the teacher action is executed; otherwise, the student action is executed.
         The teacher action is always stored as the privileged action for training.
         """
-        student_actions = self.student(obs).detach()
         teacher_actions = self.teacher(obs).detach()
 
         beta = self.get_beta()
         if beta > 0 and torch.rand(1).item() < beta:
             self.transition.actions = teacher_actions.clone()
         else:
+            student_actions = self.student(obs).detach()
             self.transition.actions = student_actions.clone()
 
         self.transition.privileged_actions = teacher_actions
@@ -286,25 +255,11 @@ class Dagger:
                     batch_indices
                 ]
 
-                actions = self.student(batch_observations)
-
-                behavior_loss = self.loss_fn(actions, batch_privileged_actions)
-
-                loss = loss + behavior_loss
-                mean_behavior_loss += behavior_loss.item()
+                loss = self.student.update_once(
+                    obs=batch_observations, action_expert=batch_privileged_actions
+                )
+                mean_behavior_loss += loss.item()
                 cnt += 1
-
-                self.optimizer.zero_grad()
-                loss.backward()
-                if self.is_multi_gpu:
-                    self.reduce_parameters()
-                if self.max_grad_norm:
-                    nn.utils.clip_grad_norm_(
-                        self.student.parameters(), self.max_grad_norm
-                    )
-                self.optimizer.step()
-                self.student.detach_hidden_state()
-                loss = 0
 
         mean_behavior_loss /= cnt if cnt > 0 else 1
         self.storage.clear()
@@ -337,24 +292,32 @@ class Dagger:
         """Return a dict of all models and aggregated dataset for saving."""
         saved_dict = {
             "student_state_dict": self.student.state_dict(),
-            "teacher_state_dict": self.teacher.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
+            # "teacher_state_dict": self.teacher.state_dict(),
+            # "optimizer_state_dict": self.optimizer.state_dict(),
             "num_updates": self.num_updates,
         }
 
-        if self.aggregated_observations is not None:
-            saved_dict["aggregated_observations"] = self.aggregated_observations
-            saved_dict[
-                "aggregated_privileged_actions"
-            ] = self.aggregated_privileged_actions
-            saved_dict["aggregated_dones"] = self.aggregated_dones
-            saved_dict["total_samples"] = self.total_samples
+        # if self.aggregated_observations is not None:
+        #     saved_dict["aggregated_observations"] = self.aggregated_observations
+        #     saved_dict[
+        #         "aggregated_privileged_actions"
+        #     ] = self.aggregated_privileged_actions
+        #     saved_dict["aggregated_dones"] = self.aggregated_dones
+        #     saved_dict["total_samples"] = self.total_samples
 
         return saved_dict
 
-    def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
+    def load(
+        self,
+        stu_loaded_dict: dict,
+        tea_loaded_dict: dict,
+        load_cfg: dict | None,
+        strict: bool,
+    ) -> bool:
         """Load specified models and aggregated dataset from a saved dict."""
-        if load_cfg is None and any("actor_state_dict" in key for key in loaded_dict):
+        if load_cfg is None and any(
+            "actor_state_dict" in key for key in stu_loaded_dict
+        ):
             load_cfg = {"teacher": True, "iteration": False}
         elif load_cfg is None:
             load_cfg = {
@@ -367,34 +330,37 @@ class Dagger:
 
         if load_cfg.get("student"):
             self.student.load_state_dict(
-                loaded_dict["student_state_dict"], strict=strict
+                stu_loaded_dict["student_state_dict"], strict=strict
             )
         if load_cfg.get("teacher"):
             self.teacher.load_state_dict(
-                loaded_dict.get("teacher_state_dict")
-                or loaded_dict["actor_state_dict"],
+                tea_loaded_dict.get("teacher_state_dict")
+                or stu_loaded_dict["actor_state_dict"],
                 strict=strict,
             )
             self.teacher_loaded = True
         if load_cfg.get("optimizer"):
-            self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
+            self.optimizer.load_state_dict(stu_loaded_dict["optimizer_state_dict"])
 
-        if load_cfg.get("aggregated_data") and "aggregated_observations" in loaded_dict:
-            self.aggregated_observations = loaded_dict["aggregated_observations"]
-            self.aggregated_privileged_actions = loaded_dict[
+        if (
+            load_cfg.get("aggregated_data")
+            and "aggregated_observations" in stu_loaded_dict
+        ):
+            self.aggregated_observations = stu_loaded_dict["aggregated_observations"]
+            self.aggregated_privileged_actions = stu_loaded_dict[
                 "aggregated_privileged_actions"
             ]
-            self.aggregated_dones = loaded_dict["aggregated_dones"]
-            self.total_samples = loaded_dict.get(
+            self.aggregated_dones = stu_loaded_dict["aggregated_dones"]
+            self.total_samples = stu_loaded_dict.get(
                 "total_samples", self.aggregated_observations.shape[0]
             )
 
-        if "num_updates" in loaded_dict:
-            self.num_updates = loaded_dict["num_updates"]
+        if "num_updates" in stu_loaded_dict:
+            self.num_updates = stu_loaded_dict["num_updates"]
 
         return load_cfg.get("iteration", False)
 
-    def get_policy(self) -> MLPModel:
+    def get_policy(self) -> FlowMatching:
         """Get the policy model."""
         return self.student
 
@@ -452,13 +418,14 @@ class Dagger:
 
     def broadcast_parameters(self) -> None:
         """Broadcast model parameters to all GPUs."""
-        # Obtain the model parameters on current GPU
-        model_params = [self.student.state_dict(), self.teacher.state_dict()]
-        # Broadcast the model parameters
-        torch.distributed.broadcast_object_list(model_params, src=0)
-        # Load the model parameters on all GPUs from source GPU
-        self.student.load_state_dict(model_params[0])
-        self.teacher.load_state_dict(model_params[1])
+        # # Obtain the model parameters on current GPU
+        # model_params = [self.student.state_dict(), self.teacher.state_dict()]
+        # # Broadcast the model parameters
+        # torch.distributed.broadcast_object_list(model_params, src=0)
+        # # Load the model parameters on all GPUs from source GPU
+        # self.student.load_state_dict(model_params[0])
+        # self.teacher.load_state_dict(model_params[1])
+        pass
 
     def reduce_parameters(self) -> None:
         """Collect gradients from all GPUs and average them.
@@ -466,23 +433,24 @@ class Dagger:
         This function is called after the backward pass to synchronize the gradients across all GPUs.
         """
         # Create a tensor to store the gradients
-        grads = [
-            param.grad.view(-1)
-            for param in self.student.parameters()
-            if param.grad is not None
-        ]
-        all_grads = torch.cat(grads)
-        # Average the gradients across all GPUs
-        torch.distributed.all_reduce(all_grads, op=torch.distributed.ReduceOp.SUM)
-        all_grads /= self.gpu_world_size
-        # Update the gradients for all parameters with the reduced gradients
-        offset = 0
-        for param in self.student.parameters():
-            if param.grad is not None:
-                numel = param.numel()
-                # Copy data back from shared buffer
-                param.grad.data.copy_(
-                    all_grads[offset : offset + numel].view_as(param.grad.data)
-                )
-                # Update the offset for the next parameter
-                offset += numel
+        # grads = [
+        #     param.grad.view(-1)
+        #     for param in self.student.parameters()
+        #     if param.grad is not None
+        # ]
+        # all_grads = torch.cat(grads)
+        # # Average the gradients across all GPUs
+        # torch.distributed.all_reduce(all_grads, op=torch.distributed.ReduceOp.SUM)
+        # all_grads /= self.gpu_world_size
+        # # Update the gradients for all parameters with the reduced gradients
+        # offset = 0
+        # for param in self.student.parameters():
+        #     if param.grad is not None:
+        #         numel = param.numel()
+        #         # Copy data back from shared buffer
+        #         param.grad.data.copy_(
+        #             all_grads[offset : offset + numel].view_as(param.grad.data)
+        #         )
+        #         # Update the offset for the next parameter
+        #         offset += numel
+        pass

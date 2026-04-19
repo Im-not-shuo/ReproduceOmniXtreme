@@ -10,6 +10,32 @@ from rsl_rl.modules import EmpiricalNormalization
 from tensordict import TensorDict
 
 
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, max_len: int = 5000):
+        super().__init__()
+
+        pe = torch.zeros(max_len, d_model)
+
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(
+            1
+        )  # (max_len, 1)
+
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
+        )
+
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+
+        pe = pe.unsqueeze(0)
+
+        self.register_buffer("pe", pe)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.pe[:, : x.size(1), :]
+        return x
+
+
 class TimeEmbedding(nn.Module):
     def __init__(self, d_model, max_len=1000):
         super().__init__()
@@ -45,6 +71,15 @@ class RobotStateEmbedding(nn.Module):
         self.history_length = history_length
 
         self.proprioception_projector = nn.Sequential(
+            nn.LayerNorm(self.proprioception_dim),
+            nn.Linear(self.proprioception_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
+        )
+
+        self.history_projector = nn.Sequential(
+            nn.LayerNorm(self.proprioception_dim),
             nn.Linear(self.proprioception_dim, 256),
             nn.ReLU(),
             nn.Linear(256, 256),
@@ -52,14 +87,20 @@ class RobotStateEmbedding(nn.Module):
         )
 
         self.command_projector = nn.Sequential(
-            nn.Linear(self.command_dim, 256), nn.ReLU(), nn.Linear(256, 256), nn.ReLU()
+            nn.LayerNorm(self.command_dim),
+            nn.Linear(self.command_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.ReLU(),
         )
 
         self.transformer_encoder = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(256, 4, 2048, 0.1),
-            num_layers=6,
-            batch_first=True,
+            nn.TransformerEncoderLayer(256, 4, 2048, 0.0, batch_first=True),
+            num_layers=1,
         )
+
+        # self.pos_encoding = PositionalEncoding1D(256)
+        self.pos_encoding = PositionalEncoding(256, 100, 0)
 
         self.pooling = nn.AvgPool1d(self.history_length + 2)
         self.output_projector = nn.Linear(256, self.output_dim)
@@ -77,11 +118,12 @@ class RobotStateEmbedding(nn.Module):
 
         proprioception = self.proprioception_projector(proprioception)[:, None, :]
         command = self.command_projector(command)[:, None, :]
-        history = self.proprioception_projector(history)
+        history = self.history_projector(history)
 
         x = torch.cat(
             [proprioception, command, history], dim=1
         )  # (batch_size, history_length+2, token_dim)
+        x = self.pos_encoding(x)
         x = self.transformer_encoder(x)
         x = self.pooling(x.transpose(1, 2)).transpose(1, 2)
         x = x.squeeze(1)  # (batch_size, token_dim)
@@ -120,11 +162,18 @@ class VelocityFieldEstimator(nn.Module):
     def forward(self, state, x, t):
         proprioception, command, history = state
         state = self.state_embedding(proprioception, command, history)
+        # print(list(torch.isnan(param).any() for param in self.action_projector.parameters()))
         x = self.action_projector(x)
         t = self.time_embedding(t)
+        if len(t.shape) < len(x.shape):
+            t = t.repeat(x.shape[0], 1)
 
+        # print(state.shape, x.shape, t.shape)
         x = torch.cat([state, x, t], dim=-1)
+        # print(torch.isnan(x).any())
         x = self.mlp(x)
+        # print(torch.isnan(x).any())
+        # print()
         return x
 
 
@@ -166,6 +215,7 @@ class FlowMatching(nn.Module):
         )
         self.solver = ODESolver(self.vel_estimator)
         self.path = AffineProbPath(CondOTScheduler())
+        self.learning_rate = lr
         self.optimiser = torch.optim.Adam(self.vel_estimator.parameters(), lr=lr)
 
     def _get_obs_dim(self, obs: TensorDict, obs_groups: list[str]) -> dict[str, int]:
@@ -182,8 +232,15 @@ class FlowMatching(nn.Module):
             obs = self.get_normalized_obs(obs)
             state = self._get_obs_state(obs)
             batch_size = obs["proprioception_dagger"].shape[0]
-            x = torch.randn(batch_size, self.obs_dim_dict["action_dim"]).to(obs.device)
-            return self.solver.sample(x_init=x, step_size=0.2, state=state)
+
+            x = torch.randn(batch_size, self.obs_dim_dict["action_dim"]).to(
+                obs["proprioception_dagger"].device
+            )
+            # x = torch.zeros(batch_size, self.obs_dim_dict["action_dim"]).to(obs["proprioception_dagger"].device)
+            action = self.solver.sample(
+                x_init=x, step_size=0.2, state=state, method="euler"
+            )
+            return action
 
     def update_once(self, obs: TensorDict, action_expert: torch.Tensor) -> torch.Tensor:
         assert (
@@ -195,6 +252,7 @@ class FlowMatching(nn.Module):
         self.optimiser.zero_grad()
 
         x_0 = torch.randn_like(action_expert).to(obs.device)
+        # x_0 = torch.zeros_like(action_expert).to(obs.device)
 
         # sample time
         t = torch.rand(action_expert.shape[0]).to(obs.device)
@@ -212,11 +270,15 @@ class FlowMatching(nn.Module):
 
         # optimizer step
         loss.backward()  # backward
+
+        # clip gradient
+        nn.utils.clip_grad_norm_(self.vel_estimator.parameters(), max_norm=1.0)
+
         self.optimiser.step()  # update
 
         return loss
 
-    def update_normalizer(self, obs: TensorDict) -> None:
+    def update_normalization(self, obs: TensorDict) -> None:
         if self.obs_normalization:
             for obs_group in self.obs_groups:
                 self.obs_normalizers[obs_group].update(obs[obs_group])
@@ -227,3 +289,17 @@ class FlowMatching(nn.Module):
             for obs_group in self.obs_groups:
                 obs[obs_group] = self.obs_normalizers[obs_group](obs[obs_group])
         return obs
+
+    def get_hidden_state(self) -> None:
+        pass
+
+    def detach_hidden_state(self) -> None:
+        pass
+
+    def reset(
+        self,
+        dones: torch.Tensor | None = None,
+        hidden_state: torch.Tensor | None = None,
+    ) -> None:
+        """Reset the internal state for recurrent models (no-op)."""
+        pass
